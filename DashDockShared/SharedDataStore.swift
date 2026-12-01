@@ -1,91 +1,100 @@
 import Foundation
 
+/// Persistence shared by the app and the widget extension.
+///
+/// The app is distributed outside the App Store without an App Group, so
+/// `UserDefaults.standard` is per-bundle-ID and invisible to the widget.
+/// Anything the widget must read (metric caches, tier, currency) is therefore
+/// written as JSON files under `~/Library/Application Support/DashDock/`.
+/// Account config stays in UserDefaults because only the app reads it.
 final class SharedDataStore {
     static let shared = SharedDataStore()
 
     private let defaults: UserDefaults
+    private let sharedDir: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    // Metric caches (file-backed, readable by the widget)
     private let ga4RealtimeKey = "ga4_realtime"
     private let ga4SummaryKey = "ga4_summary"
     private let adSenseRevenueKey = "adsense_revenue"
     private let searchConsoleKey = "search_console"
+    private var metricKeys: [String] {
+        [ga4RealtimeKey, ga4SummaryKey, adSenseRevenueKey, searchConsoleKey]
+    }
+
+    /// Identifies which account/property/AdSense account the metric caches belong to.
+    private let cacheOwnerKey = "cache_owner"
+
+    // App-only config (UserDefaults)
     private let currentAccountKey = "current_account"
     private let accountsKey = "accounts"
     private let appTierKey = "app_tier"
     private let preferredCurrencyKey = "preferred_currency"
 
-    private let sharedStateURL: URL
+    private var sharedStateURL: URL { sharedDir.appendingPathComponent("shared_state.json") }
 
-    init() {
-        // Use standard UserDefaults for sideload; switch to App Group for App Store
-        self.defaults = .standard
-
-        // Also write to shared file for widget extension
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let sharedDir = appSupport.appendingPathComponent("DashDock", isDirectory: true)
+    init(defaults: UserDefaults = .standard, directory: URL? = nil) {
+        self.defaults = defaults
+        if let directory {
+            sharedDir = directory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            sharedDir = appSupport.appendingPathComponent("DashDock", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
-        sharedStateURL = sharedDir.appendingPathComponent("shared_state.json")
     }
 
-    // MARK: - GA4 Realtime
+    // MARK: - GA4
 
-    func saveGA4Realtime(_ data: CachedGA4Realtime) {
-        save(data, forKey: ga4RealtimeKey)
-    }
+    func saveGA4Realtime(_ data: CachedGA4Realtime) { saveFile(data, key: ga4RealtimeKey) }
+    func loadGA4Realtime() -> CachedGA4Realtime? { loadFile(CachedGA4Realtime.self, key: ga4RealtimeKey) }
 
-    func loadGA4Realtime() -> CachedGA4Realtime? {
-        load(CachedGA4Realtime.self, forKey: ga4RealtimeKey)
-    }
-
-    // MARK: - GA4 Summary
-
-    func saveGA4Summary(_ data: CachedGA4Summary) {
-        save(data, forKey: ga4SummaryKey)
-    }
-
-    func loadGA4Summary() -> CachedGA4Summary? {
-        load(CachedGA4Summary.self, forKey: ga4SummaryKey)
-    }
+    func saveGA4Summary(_ data: CachedGA4Summary) { saveFile(data, key: ga4SummaryKey) }
+    func loadGA4Summary() -> CachedGA4Summary? { loadFile(CachedGA4Summary.self, key: ga4SummaryKey) }
 
     // MARK: - AdSense
 
-    func saveAdSenseRevenue(_ data: CachedAdSenseRevenue) {
-        save(data, forKey: adSenseRevenueKey)
-    }
-
-    func loadAdSenseRevenue() -> CachedAdSenseRevenue? {
-        load(CachedAdSenseRevenue.self, forKey: adSenseRevenueKey)
-    }
+    func saveAdSenseRevenue(_ data: CachedAdSenseRevenue) { saveFile(data, key: adSenseRevenueKey) }
+    func loadAdSenseRevenue() -> CachedAdSenseRevenue? { loadFile(CachedAdSenseRevenue.self, key: adSenseRevenueKey) }
 
     // MARK: - Search Console
 
-    func saveSearchConsole(_ data: CachedSearchConsole) {
-        save(data, forKey: searchConsoleKey)
+    func saveSearchConsole(_ data: CachedSearchConsole) { saveFile(data, key: searchConsoleKey) }
+    func loadSearchConsole() -> CachedSearchConsole? { loadFile(CachedSearchConsole.self, key: searchConsoleKey) }
+
+    // MARK: - Cache ownership
+
+    /// Clears the metric caches when they were fetched for a different
+    /// account, GA4 property or AdSense account. Returns true if cleared.
+    @discardableResult
+    func claimMetricCaches(for account: GoogleAccount) -> Bool {
+        let owner = [account.id, account.ga4PropertyID ?? "", account.adSenseAccountName ?? ""].joined(separator: "|")
+        guard defaults.string(forKey: cacheOwnerKey) != owner else { return false }
+        clearMetricCaches()
+        defaults.set(owner, forKey: cacheOwnerKey)
+        return true
     }
 
-    func loadSearchConsole() -> CachedSearchConsole? {
-        load(CachedSearchConsole.self, forKey: searchConsoleKey)
+    func clearMetricCaches() {
+        for key in metricKeys {
+            try? FileManager.default.removeItem(at: fileURL(for: key))
+            defaults.removeObject(forKey: key) // legacy location (≤ 1.1.2)
+        }
+        defaults.removeObject(forKey: cacheOwnerKey)
     }
 
-    // MARK: - Account
+    // MARK: - Accounts
 
-    func saveCurrentAccount(_ account: GoogleAccount) {
-        save(account, forKey: currentAccountKey)
-    }
+    func saveCurrentAccount(_ account: GoogleAccount) { save(account, forKey: currentAccountKey) }
+    func loadCurrentAccount() -> GoogleAccount? { load(GoogleAccount.self, forKey: currentAccountKey) }
+    func clearCurrentAccount() { defaults.removeObject(forKey: currentAccountKey) }
 
-    func loadCurrentAccount() -> GoogleAccount? {
-        load(GoogleAccount.self, forKey: currentAccountKey)
-    }
+    func saveAccounts(_ accounts: [GoogleAccount]) { save(accounts, forKey: accountsKey) }
+    func loadAccounts() -> [GoogleAccount] { load([GoogleAccount].self, forKey: accountsKey) ?? [] }
 
-    func saveAccounts(_ accounts: [GoogleAccount]) {
-        save(accounts, forKey: accountsKey)
-    }
-
-    func loadAccounts() -> [GoogleAccount] {
-        load([GoogleAccount].self, forKey: accountsKey) ?? []
-    }
+    // MARK: - Tier & currency (mirrored to shared_state.json for the widget)
 
     func saveAppTier(_ tier: AppTier) {
         defaults.set(tier.rawValue, forKey: appTierKey)
@@ -119,6 +128,24 @@ final class SharedDataStore {
 
     // MARK: - Helpers
 
+    private func fileURL(for key: String) -> URL {
+        sharedDir.appendingPathComponent("\(key).json")
+    }
+
+    private func saveFile<T: Encodable>(_ value: T, key: String) {
+        guard let data = try? encoder.encode(value) else { return }
+        try? data.write(to: fileURL(for: key), options: .atomic)
+    }
+
+    private func loadFile<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        if let data = try? Data(contentsOf: fileURL(for: key)),
+           let value = try? decoder.decode(type, from: data) {
+            return value
+        }
+        // Fall back to the pre-file location so upgraded installs keep their cache.
+        return load(type, forKey: key)
+    }
+
     private func save<T: Encodable>(_ value: T, forKey key: String) {
         guard let data = try? encoder.encode(value) else { return }
         defaults.set(data, forKey: key)
@@ -127,13 +154,6 @@ final class SharedDataStore {
     private func load<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
         guard let data = defaults.data(forKey: key) else { return nil }
         return try? decoder.decode(type, from: data)
-    }
-
-    func clearAll() {
-        [ga4RealtimeKey, ga4SummaryKey, adSenseRevenueKey, searchConsoleKey, currentAccountKey, accountsKey, appTierKey, preferredCurrencyKey].forEach {
-            defaults.removeObject(forKey: $0)
-        }
-        try? FileManager.default.removeItem(at: sharedStateURL)
     }
 
     private func saveSharedState() {

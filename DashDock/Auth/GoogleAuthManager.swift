@@ -14,6 +14,7 @@ final class GoogleAuthManager {
     private let store = SharedDataStore.shared
     private var httpListener: NWListener?
     private var pendingCodeVerifier: String?
+    private var pendingState: String?
 
     // Loaded from Config.xcconfig via Info.plist
     private var clientID: String {
@@ -50,9 +51,11 @@ final class GoogleAuthManager {
         let codeVerifier = generateCodeVerifier()
         let codeChallenge = generateCodeChallenge(from: codeVerifier)
         pendingCodeVerifier = codeVerifier
+        let state = generateCodeVerifier()
+        pendingState = state
 
         // Start local HTTP server to receive the OAuth callback
-        startLocalServer(codeVerifier: codeVerifier)
+        startLocalServer(codeVerifier: codeVerifier, expectedState: state)
 
         guard let port = httpListener?.port?.rawValue else {
             isLoading = false
@@ -72,6 +75,7 @@ final class GoogleAuthManager {
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "access_type", value: "offline"),
             URLQueryItem(name: "prompt", value: "consent"),
+            URLQueryItem(name: "state", value: state),
         ]
 
         guard let authURL = components.url else {
@@ -87,11 +91,49 @@ final class GoogleAuthManager {
 
     // MARK: - Sign Out
 
+    /// Signs out the current account only. Other connected accounts, the
+    /// license tier and preferences are kept; if another account still has a
+    /// token, it becomes current.
     func signOut() {
         guard let account = currentAccount else { return }
         TokenStore.delete(forAccount: account.id)
-        currentAccount = nil
-        store.clearAll()
+
+        let remaining = store.loadAccounts().filter { $0.id != account.id }
+        store.saveAccounts(remaining)
+        store.clearMetricCaches()
+
+        if let next = remaining.first(where: { TokenStore.load(forAccount: $0.id) != nil }) {
+            store.saveCurrentAccount(next)
+            currentAccount = next
+        } else {
+            store.clearCurrentAccount()
+            currentAccount = nil
+        }
+    }
+
+    // MARK: - Account Selection
+
+    /// Makes `account` current. Views react to `currentAccount` changing.
+    func switchAccount(to account: GoogleAccount) {
+        store.saveCurrentAccount(account)
+        currentAccount = account
+    }
+
+    /// Persists edits (property, AdSense account…) to the current account and
+    /// the accounts list.
+    func updateCurrentAccount(_ update: (inout GoogleAccount) -> Void) {
+        guard var account = currentAccount else { return }
+        update(&account)
+        store.saveCurrentAccount(account)
+
+        var all = store.loadAccounts()
+        if let idx = all.firstIndex(where: { $0.id == account.id }) {
+            all[idx] = account
+        } else {
+            all.append(account)
+        }
+        store.saveAccounts(all)
+        currentAccount = account
     }
 
     // MARK: - Token Management
@@ -113,13 +155,14 @@ final class GoogleAuthManager {
 
     // MARK: - Local HTTP Server
 
-    private func startLocalServer(codeVerifier: String) {
+    private func startLocalServer(codeVerifier: String, expectedState: String) {
         stopLocalServer()
 
         do {
-            // Use port 0 to let the system assign a free port
+            // Loopback only, system-assigned port
             let params = NWParameters.tcp
-            let listener = try NWListener(using: params, on: .any)
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+            let listener = try NWListener(using: params)
 
             listener.stateUpdateHandler = { [weak self] state in
                 if case .failed = state {
@@ -133,7 +176,7 @@ final class GoogleAuthManager {
             listener.newConnectionHandler = { [weak self] connection in
                 guard let self else { return }
                 Task { @MainActor in
-                    self.handleConnection(connection, codeVerifier: codeVerifier)
+                    self.handleConnection(connection, codeVerifier: codeVerifier, expectedState: expectedState)
                 }
             }
 
@@ -154,7 +197,7 @@ final class GoogleAuthManager {
         httpListener = nil
     }
 
-    private func handleConnection(_ connection: NWConnection, codeVerifier: String) {
+    private func handleConnection(_ connection: NWConnection, codeVerifier: String, expectedState: String) {
         connection.start(queue: .global(qos: .userInitiated))
         let redirectURI = "http://127.0.0.1:\(httpListener?.port?.rawValue ?? 0)"
 
@@ -170,7 +213,8 @@ final class GoogleAuthManager {
             guard let firstLine = requestString.components(separatedBy: "\r\n").first,
                   let path = firstLine.components(separatedBy: " ").dropFirst().first,
                   let urlComponents = URLComponents(string: "http://localhost\(path)"),
-                  let code = urlComponents.queryItems?.first(where: { $0.name == "code" })?.value
+                  let code = urlComponents.queryItems?.first(where: { $0.name == "code" })?.value,
+                  urlComponents.queryItems?.first(where: { $0.name == "state" })?.value == expectedState
             else {
                 // Send error response
                 let errorHTML = self.buildHTML(
@@ -261,7 +305,10 @@ final class GoogleAuthManager {
             "redirect_uri": redirectURI,
         ]
 
-        guard let tokenResponse = await postTokenRequest(params) else { return }
+        guard let tokenResponse = await postTokenRequest(params) else {
+            isLoading = false
+            return
+        }
 
         let token = TokenStore(
             accessToken: tokenResponse.accessToken,
@@ -284,16 +331,22 @@ final class GoogleAuthManager {
         )
 
         TokenStore.save(token, forAccount: account.id)
-        store.saveCurrentAccount(account)
 
+        // Re-signing an existing account keeps its property/AdSense config.
         var accounts = store.loadAccounts()
-        if !accounts.contains(where: { $0.id == account.id }) {
+        let resolved: GoogleAccount
+        if let existing = accounts.first(where: { $0.id == account.id }) {
+            resolved = existing
+        } else {
+            resolved = account
             accounts.append(account)
             store.saveAccounts(accounts)
         }
 
-        currentAccount = account
+        store.saveCurrentAccount(resolved)
+        currentAccount = resolved
         isLoading = false
+        pendingState = nil
     }
 
     private func refreshToken(_ token: TokenStore, accountID: String) async -> TokenStore? {
@@ -304,8 +357,16 @@ final class GoogleAuthManager {
             "grant_type": "refresh_token",
         ]
 
-        guard let response = await postTokenRequest(params) else {
+        let response: TokenResponse
+        switch await requestToken(params) {
+        case .success(let value):
+            response = value
+        case .revoked:
+            // Refresh token is no longer valid: this account must sign in again.
             signOut()
+            return nil
+        case .failed:
+            // Offline or transient server error: keep the session and retry on the next poll.
             return nil
         }
 
@@ -319,7 +380,20 @@ final class GoogleAuthManager {
         return newToken
     }
 
+    private enum TokenResult {
+        case success(TokenResponse)
+        case revoked
+        case failed
+    }
+
     private func postTokenRequest(_ params: [String: String]) async -> TokenResponse? {
+        if case .success(let response) = await requestToken(params) {
+            return response
+        }
+        return nil
+    }
+
+    private func requestToken(_ params: [String: String]) async -> TokenResult {
         var request = URLRequest(url: URL(string: tokenEndpoint)!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -329,11 +403,17 @@ final class GoogleAuthManager {
             .data(using: .utf8)
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            return try JSONDecoder().decode(TokenResponse.self, from: data)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let decoded = try? JSONDecoder().decode(TokenResponse.self, from: data) {
+                return .success(decoded)
+            }
+            let oauthError = (try? JSONDecoder().decode(TokenErrorResponse.self, from: data))?.error
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            errorMessage = "Token exchange failed: \(oauthError ?? "HTTP \(status)")"
+            return oauthError == "invalid_grant" ? .revoked : .failed
         } catch {
             errorMessage = "Token exchange failed: \(error.localizedDescription)"
-            return nil
+            return .failed
         }
     }
 
@@ -378,6 +458,10 @@ private struct TokenResponse: Decodable {
         case expiresIn = "expires_in"
         case tokenType = "token_type"
     }
+}
+
+private struct TokenErrorResponse: Decodable {
+    let error: String
 }
 
 private struct GoogleUserInfo: Decodable {

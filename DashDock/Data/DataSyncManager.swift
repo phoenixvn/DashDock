@@ -13,22 +13,67 @@ final class DataSyncManager {
     private var ga4Client: GA4Client?
     private var adSenseClient: AdSenseClient?
     private let store = SharedDataStore.shared
+    private let defaults = UserDefaults.standard
     private var realtimeTimer: Timer?
     private var reportTimer: Timer?
     private var adSenseTimer: Timer?
+    private var tierObserver: NSObjectProtocol?
 
-    var realtimeInterval: TimeInterval = 30
-    var reportInterval: TimeInterval = 300
-    var adSenseInterval: TimeInterval = 300  // 5 minutes
+    private static let realtimeIntervalKey = "refresh_realtime_interval"
+    private static let reportIntervalKey = "refresh_report_interval"
 
-    private var shouldShowAds: Bool {
-        SubscriptionManager.shared.currentTier == .free
+    /// User-chosen intervals, persisted. Polling uses the effective values,
+    /// which respect the plan's minimum.
+    var realtimeInterval: TimeInterval {
+        didSet { defaults.set(realtimeInterval, forKey: Self.realtimeIntervalKey) }
+    }
+    var reportInterval: TimeInterval {
+        didSet { defaults.set(reportInterval, forKey: Self.reportIntervalKey) }
+    }
+    let adSenseInterval: TimeInterval = 300  // 5 minutes
+
+    var effectiveRealtimeInterval: TimeInterval {
+        RefreshPolicy.effectiveInterval(requested: realtimeInterval, minimum: SubscriptionManager.shared.minRefreshInterval)
+    }
+    var effectiveReportInterval: TimeInterval {
+        RefreshPolicy.effectiveInterval(requested: reportInterval, minimum: RefreshPolicy.minimumReportInterval)
+    }
+
+    var isPolling: Bool { realtimeTimer != nil }
+
+    init() {
+        let storedRealtime = UserDefaults.standard.double(forKey: Self.realtimeIntervalKey)
+        let storedReport = UserDefaults.standard.double(forKey: Self.reportIntervalKey)
+        realtimeInterval = storedRealtime > 0 ? storedRealtime : 30
+        reportInterval = storedReport > 0 ? storedReport : 300
+
+        // Plan changes alter the minimum refresh interval.
+        tierObserver = NotificationCenter.default.addObserver(
+            forName: .dashDockTierDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPolling else { return }
+                self.startPolling()
+            }
+        }
     }
 
     func configure(apiClient: APIClient) {
         self.ga4Client = GA4Client(apiClient: apiClient)
         self.adSenseClient = AdSenseClient(apiClient: apiClient)
+        // Drop cached metrics that belong to another account/property.
+        if let account = store.loadCurrentAccount() {
+            store.claimMetricCaches(for: account)
+        }
         loadCachedData()
+    }
+
+    func clearInMemoryData() {
+        ga4Realtime = nil
+        ga4Summary = nil
+        adSenseRevenue = nil
+        lastError = nil
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     // MARK: - Start / Stop
@@ -36,37 +81,27 @@ final class DataSyncManager {
     func startPolling() {
         stopPolling()
 
-        if !shouldShowAds {
-            adSenseRevenue = nil
-        }
-
-        realtimeTimer = Timer.scheduledTimer(withTimeInterval: realtimeInterval, repeats: true) { [weak self] _ in
+        realtimeTimer = Timer.scheduledTimer(withTimeInterval: effectiveRealtimeInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.fetchRealtime()
             }
         }
 
-        reportTimer = Timer.scheduledTimer(withTimeInterval: reportInterval, repeats: true) { [weak self] _ in
+        reportTimer = Timer.scheduledTimer(withTimeInterval: effectiveReportInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.fetchReports()
             }
         }
 
-        if shouldShowAds {
-            adSenseTimer = Timer.scheduledTimer(withTimeInterval: adSenseInterval, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.fetchAdSense()
-                }
+        adSenseTimer = Timer.scheduledTimer(withTimeInterval: adSenseInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.fetchAdSense()
             }
         }
 
         // Fetch immediately
         Task {
-            await fetchRealtime()
-            await fetchReports()
-            if shouldShowAds {
-                await fetchAdSense()
-            }
+            await refreshAll()
         }
     }
 
@@ -84,9 +119,7 @@ final class DataSyncManager {
     func refreshAll() async {
         await fetchRealtime()
         await fetchReports()
-        if shouldShowAds {
-            await fetchAdSense()
-        }
+        await fetchAdSense()
     }
 
     // MARK: - Fetch GA4
@@ -177,14 +210,16 @@ final class DataSyncManager {
     // MARK: - Fetch AdSense
 
     private func fetchAdSense() async {
-        guard let client = adSenseClient,
-              let accountName = store.loadCurrentAccount()?.adSenseAccountName
-        else { return }
+        guard let client = adSenseClient else { return }
+        guard let accountName = store.loadCurrentAccount()?.adSenseAccountName else {
+            adSenseRevenue = nil
+            return
+        }
 
         do {
             // Fetch today's summary
             let todayReport = try await client.fetchTodaySummary(accountName: accountName)
-            let todayTotals = parseTotals(todayReport)
+            let todayTotals = AdSenseReportParser.totals(todayReport)
 
             // Fetch yesterday for comparison
             let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
@@ -193,18 +228,18 @@ final class DataSyncManager {
                 accountName: accountName,
                 startDate: AdSenseDateRange(startDate: yDateStr, endDate: yDateStr)
             )
-            let yesterdayTotals = parseTotals(yesterdayReport)
+            let yesterdayTotals = AdSenseReportParser.totals(yesterdayReport)
 
             // Fetch 7-day and 30-day summaries
             let report7d = try await client.fetchRangeSummary(accountName: accountName, days: 7)
             let report30d = try await client.fetchRangeSummary(accountName: accountName, days: 30)
 
-            let earnings7d = parseEarnings(report7d)
-            let earnings30d = parseEarnings(report30d)
+            let earnings7d = AdSenseReportParser.earnings(report7d)
+            let earnings30d = AdSenseReportParser.earnings(report30d)
 
             // Fetch daily breakdown for sparkline
             let dailyReport = try await client.fetchDailyReport(accountName: accountName, days: 7)
-            let dailyEarnings = parseDailyEarnings(dailyReport)
+            let dailyEarnings = AdSenseReportParser.dailyEarnings(dailyReport)
 
             let cached = CachedAdSenseRevenue(
                 todayEarnings: todayTotals.earnings,
@@ -224,63 +259,6 @@ final class DataSyncManager {
         } catch {
             // Don't overwrite lastError from GA4 — AdSense errors are secondary
             print("[AdSense] Error: \(error.localizedDescription)")
-        }
-    }
-
-    // MARK: - AdSense Parse Helpers
-
-    private struct AdSenseTotals {
-        let earnings: Double
-        let clicks: Int
-        let impressions: Int
-        let rpm: Double
-        let cpc: Double
-    }
-
-    private func parseTotals(_ report: AdSenseReportResponse) -> AdSenseTotals {
-        let headers = report.headers ?? []
-        let cells = report.totals?.cells ?? []
-
-        var earnings = 0.0, clicks = 0, impressions = 0, rpm = 0.0, cpc = 0.0
-
-        for (i, header) in headers.enumerated() where i < cells.count {
-            let val = cells[i].value ?? "0"
-            switch header.name {
-            case "ESTIMATED_EARNINGS":
-                earnings = Double(val) ?? 0
-            case "CLICKS":
-                clicks = Int(val) ?? 0
-            case "IMPRESSIONS":
-                impressions = Int(val) ?? 0
-            case "PAGE_VIEWS_RPM":
-                rpm = Double(val) ?? 0
-            case "COST_PER_CLICK":
-                cpc = Double(val) ?? 0
-            default:
-                break
-            }
-        }
-
-        return AdSenseTotals(earnings: earnings, clicks: clicks, impressions: impressions, rpm: rpm, cpc: cpc)
-    }
-
-    private func parseEarnings(_ report: AdSenseReportResponse) -> Double {
-        let cells = report.totals?.cells ?? []
-        return Double(cells.first?.value ?? "0") ?? 0
-    }
-
-    private func parseDailyEarnings(_ report: AdSenseReportResponse) -> [CachedAdSenseRevenue.DailyEarning] {
-        let headers = report.headers ?? []
-        let rows = report.rows ?? []
-
-        let dateIdx = headers.firstIndex { $0.name == "DATE" } ?? 0
-        let earningsIdx = headers.firstIndex { $0.name == "ESTIMATED_EARNINGS" } ?? 1
-
-        return rows.compactMap { row in
-            guard dateIdx < row.cells.count, earningsIdx < row.cells.count else { return nil }
-            let date = row.cells[dateIdx].value ?? ""
-            let earnings = Double(row.cells[earningsIdx].value ?? "0") ?? 0
-            return CachedAdSenseRevenue.DailyEarning(date: date, earnings: earnings)
         }
     }
 

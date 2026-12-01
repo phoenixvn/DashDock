@@ -4,7 +4,6 @@ struct MenuBarHeaderView: View {
     let authManager: GoogleAuthManager
     let syncManager: DataSyncManager
     let appState: AppState
-    let onStartSync: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -114,14 +113,7 @@ struct MenuBarHeaderView: View {
     }
 
     private func switchToAccount(_ account: GoogleAccount) {
-        SharedDataStore.shared.saveCurrentAccount(account)
-        authManager.currentAccount = account
-
-        if account.ga4PropertyID == nil {
-            appState.showSetup = true
-        } else {
-            appState.showSetup = false
-            onStartSync()
-        }
+        // MenuBarPopover reacts to the account change (setup or sync).
+        authManager.switchAccount(to: account)
     }
 }

@@ -101,3 +101,27 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.bami.dashdock.watch
         INFOPLIST_FILE: DashDockWatch/Info.plist
     dependencies: []
+
+  # Unit tests for pure logic. Compiles the tested sources directly (no host
+  # app), so tests never touch the installed app's defaults or Keychain.
+  DashDockTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: DashDockTests
+      - path: DashDockShared
+        excludes:
+          - "**/.DS_Store"
+      - DashDock/Billing/LicensePolicy.swift
+      - DashDock/Billing/PolarModels.swift
+      - DashDock/Data/RefreshPolicy.swift
+      - DashDock/API/AdSense/AdSenseModels.swift
+      - DashDock/API/AdSense/AdSenseReportParser.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bami.dashdock.tests
+        GENERATE_INFOPLIST_FILE: true
+    scheme:
+      testTargets:
+        - DashDockTests

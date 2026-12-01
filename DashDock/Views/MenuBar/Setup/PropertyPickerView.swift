@@ -250,16 +250,9 @@ struct PropertyPickerView: View {
     }
 
     private func saveProperty(id: String, name: String) {
-        guard var account = authManager.currentAccount else { return }
-        account.ga4PropertyID = id
-        account.ga4PropertyName = name
-        SharedDataStore.shared.saveCurrentAccount(account)
-        authManager.currentAccount = account
-
-        var all = SharedDataStore.shared.loadAccounts()
-        if let idx = all.firstIndex(where: { $0.id == account.id }) {
-            all[idx] = account
-            SharedDataStore.shared.saveAccounts(all)
+        authManager.updateCurrentAccount {
+            $0.ga4PropertyID = id
+            $0.ga4PropertyName = name
         }
 
         appState.showSetup = false
@@ -267,10 +260,9 @@ struct PropertyPickerView: View {
     }
 
     private func switchToAccount(_ account: GoogleAccount) {
-        SharedDataStore.shared.saveCurrentAccount(account)
-        authManager.currentAccount = account
+        // MenuBarPopover starts syncing when currentAccount changes.
         appState.showSetup = false
-        onComplete()
+        authManager.switchAccount(to: account)
     }
 
     private func friendlyError(_ msg: String) -> String {

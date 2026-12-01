@@ -63,7 +63,7 @@ final class SubscriptionManager {
         }
 
         hasStoredLicense = true
-        await validateLicenseKey(key)
+        await validateLicenseKey(key, isNewKey: false)
     }
 
     func openCheckout() {
@@ -75,6 +75,9 @@ final class SubscriptionManager {
         NSWorkspace.shared.open(checkoutURL)
     }
 
+    /// Activates a new key (typed in Settings or from a `dashdock://activate` link).
+    /// The key is stored only after Polar accepts it, so a bad key or a stray
+    /// link never replaces a working license.
     func activateLicense(_ rawKey: String) async {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
@@ -82,9 +85,8 @@ final class SubscriptionManager {
             return
         }
 
-        hasStoredLicense = true
-        saveKeychainString(key, account: licenseKeyAccount)
-        await validateLicenseKey(key)
+        let isSameKey = key == loadKeychainString(account: licenseKeyAccount)
+        await validateLicenseKey(key, isNewKey: !isSameKey)
     }
 
     func validateCurrentLicense() async {
@@ -95,7 +97,7 @@ final class SubscriptionManager {
         }
 
         hasStoredLicense = true
-        await validateLicenseKey(key)
+        await validateLicenseKey(key, isNewKey: false)
     }
 
     func clearLicense() {
@@ -114,11 +116,10 @@ final class SubscriptionManager {
         billingError = nil
     }
 
-    private func validateLicenseKey(_ key: String) async {
+    private func validateLicenseKey(_ key: String, isNewKey: Bool) async {
         guard let organizationID = PolarConfig.organizationID else {
             billingError = "Missing POLAR_ORGANIZATION_ID in Config.xcconfig."
-            currentTier = .free
-            saveTier()
+            if !isNewKey { applyFailure(.transient) }
             return
         }
 
@@ -126,8 +127,13 @@ final class SubscriptionManager {
         billingError = nil
         defer { isWorking = false }
 
+        // An activation ID belongs to one key; never reuse it for a different key.
+        let storedActivationID = isNewKey ? nil : loadKeychainString(account: activationIDAccount)
+
         do {
-            let activationID = await registerActivationIfPossible(key: key, organizationID: organizationID)
+            let activationID = await registerActivationIfPossible(
+                key: key, organizationID: organizationID, existingActivationID: storedActivationID
+            )
             let response = try await validate(key: key, organizationID: organizationID, activationID: activationID)
 
             guard response.status == "granted" else {
@@ -140,6 +146,14 @@ final class SubscriptionManager {
 
             currentTier = .pro
             saveTier()
+
+            if isNewKey {
+                deleteKeychain(service: licenseService, account: activationIDAccount)
+                defaults.removeObject(forKey: displayKeyKey)
+                defaults.removeObject(forKey: expiresAtKey)
+                licenseDisplayKey = nil
+                licenseExpiresAt = nil
+            }
 
             if let display = response.displayKey {
                 licenseDisplayKey = display
@@ -162,13 +176,25 @@ final class SubscriptionManager {
             saveKeychainString(key, account: licenseKeyAccount)
             hasStoredLicense = true
         } catch {
-            currentTier = .free
-            saveTier()
             billingError = error.localizedDescription
+            // A rejected new key leaves the current license untouched.
+            if !isNewKey {
+                applyFailure(LicensePolicy.classify(error))
+            }
         }
     }
 
-    private func registerActivationIfPossible(key: String, organizationID: String) async -> String? {
+    private func applyFailure(_ failure: LicensePolicy.Failure) {
+        currentTier = LicensePolicy.tierAfterFailure(
+            failure,
+            currentTier: currentTier,
+            lastValidatedAt: lastValidatedAt,
+            expiresAt: licenseExpiresAt
+        )
+        saveTier()
+    }
+
+    private func registerActivationIfPossible(key: String, organizationID: String, existingActivationID: String?) async -> String? {
         let endpoint = "https://api.polar.sh/v1/customer-portal/license-keys/activate"
         var payload: [String: Any] = [
             "key": key,
@@ -178,8 +204,8 @@ final class SubscriptionManager {
             "meta": ["platform": "macOS", "app": "DashDock"],
         ]
 
-        if let existingActivation = loadKeychainString(account: activationIDAccount), !existingActivation.isEmpty {
-            payload["activation_id"] = existingActivation
+        if let existingActivationID, !existingActivationID.isEmpty {
+            payload["activation_id"] = existingActivationID
         }
 
         do {
@@ -187,7 +213,7 @@ final class SubscriptionManager {
             let response = try JSONDecoder().decode(PolarActivationResponse.self, from: data)
             return response.id
         } catch {
-            return loadKeychainString(account: activationIDAccount)
+            return existingActivationID
         }
     }
 
@@ -224,7 +250,7 @@ final class SubscriptionManager {
         }
 
         guard (200 ... 299).contains(http.statusCode) else {
-            throw PolarLicenseError.api(parseErrorMessage(data: data) ?? "HTTP \(http.statusCode)")
+            throw PolarLicenseError.http(status: http.statusCode, message: parseErrorMessage(data: data) ?? "HTTP \(http.statusCode)")
         }
 
         return data
@@ -257,9 +283,13 @@ final class SubscriptionManager {
     }
 
     private func saveTier() {
+        let changed = defaults.string(forKey: tierKey) != currentTier.rawValue
         defaults.set(currentTier.rawValue, forKey: tierKey)
         SharedDataStore.shared.saveAppTier(currentTier)
         WidgetCenter.shared.reloadAllTimelines()
+        if changed {
+            NotificationCenter.default.post(name: .dashDockTierDidChange, object: nil)
+        }
     }
 
     private func loadLicenseMetadata() {
@@ -340,4 +370,8 @@ final class SubscriptionManager {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+}
+
+extension Notification.Name {
+    static let dashDockTierDidChange = Notification.Name("DashDockTierDidChange")
 }

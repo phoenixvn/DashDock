@@ -18,9 +18,6 @@ struct DashDockApp: App {
             )
             .environmentObject(updateManager)
             .frame(width: 360, height: 500)
-            .onOpenURL { url in
-                handleURL(url)
-            }
         } label: {
             MenuBarLabel(syncManager: syncManager)
         }
@@ -29,13 +26,32 @@ struct DashDockApp: App {
         Settings {
             SettingsView(authManager: authManager, syncManager: syncManager)
                 .environmentObject(updateManager)
-                .onOpenURL { url in
-                    handleURL(url)
-                }
         }
     }
+}
 
-    private func handleURL(_ url: URL) {
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// `dashdock://` URLs are handled here rather than with `.onOpenURL`, which
+    /// only fires when a SwiftUI window (the popover or Settings) is open.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURL(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
+    @objc private func handleGetURL(_ event: NSAppleEventDescriptor, withReplyEvent _: NSAppleEventDescriptor) {
+        guard let string = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let url = URL(string: string)
+        else { return }
+        // Apple events are delivered on the main thread.
+        MainActor.assumeIsolated { Self.handle(url) }
+    }
+
+    @MainActor
+    static func handle(_ url: URL) {
         guard url.scheme == "dashdock" else { return }
         switch url.host {
         case "activate":
@@ -47,9 +63,7 @@ struct DashDockApp: App {
             break
         }
     }
-}
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         ProcessInfo.processInfo.disableSuddenTermination()
         ProcessInfo.processInfo.disableAutomaticTermination("Menu bar app must stay running")
