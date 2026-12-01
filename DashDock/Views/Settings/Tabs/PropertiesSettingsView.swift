@@ -191,16 +191,9 @@ struct PropertiesSettingsView: View {
     }
 
     private func selectProperty(id: String, name: String) {
-        guard var account = authManager.currentAccount else { return }
-        account.ga4PropertyID = id
-        account.ga4PropertyName = name
-        SharedDataStore.shared.saveCurrentAccount(account)
-        authManager.currentAccount = account
-
-        var all = SharedDataStore.shared.loadAccounts()
-        if let idx = all.firstIndex(where: { $0.id == account.id }) {
-            all[idx] = account
-            SharedDataStore.shared.saveAccounts(all)
+        authManager.updateCurrentAccount {
+            $0.ga4PropertyID = id
+            $0.ga4PropertyName = name
         }
 
         let apiClient = APIClient(authManager: authManager)
@@ -352,28 +345,21 @@ struct AdSenseAccountSection: View {
     }
 
     private func selectAdSense(_ adAccount: AdSenseAccount) {
-        guard var account = authManager.currentAccount else { return }
-        account.adSenseAccountID = adAccount.accountID
-        account.adSenseAccountName = adAccount.name
-        save(account)
+        save {
+            $0.adSenseAccountID = adAccount.accountID
+            $0.adSenseAccountName = adAccount.name
+        }
     }
 
     private func disconnectAdSense() {
-        guard var account = authManager.currentAccount else { return }
-        account.adSenseAccountID = nil
-        account.adSenseAccountName = nil
-        save(account)
+        save {
+            $0.adSenseAccountID = nil
+            $0.adSenseAccountName = nil
+        }
     }
 
-    private func save(_ account: GoogleAccount) {
-        SharedDataStore.shared.saveCurrentAccount(account)
-        authManager.currentAccount = account
-
-        var all = SharedDataStore.shared.loadAccounts()
-        if let idx = all.firstIndex(where: { $0.id == account.id }) {
-            all[idx] = account
-            SharedDataStore.shared.saveAccounts(all)
-        }
+    private func save(_ update: (inout GoogleAccount) -> Void) {
+        authManager.updateCurrentAccount(update)
 
         let apiClient = APIClient(authManager: authManager)
         syncManager.configure(apiClient: apiClient)

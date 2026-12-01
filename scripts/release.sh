@@ -43,13 +43,25 @@ build_release() {
 
     echo "Building DashDock v$VERSION..."
 
-    # Update version in Info.plist
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PROJECT_ROOT/DashDock/Resources/Info.plist"
-
-    # Increment build number
+    # Sparkle compares CFBundleVersion, so the new build must exceed every
+    # build ever published (appcast + release entries), not just Info.plist.
     local CURRENT_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PROJECT_ROOT/DashDock/Resources/Info.plist")
-    local NEW_BUILD=$((CURRENT_BUILD + 1))
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" "$PROJECT_ROOT/DashDock/Resources/Info.plist"
+    local PUBLISHED_BUILD=$(cat "$PROJECT_ROOT/appcast.xml" "$PROJECT_ROOT"/deploy/dashdock/appcast.xml "$RELEASE_DIR"/appcast-entry-*.xml 2>/dev/null \
+        | sed -n 's/.*<sparkle:version>\([0-9]*\)<\/sparkle:version>.*/\1/p' | sort -n | tail -1)
+    # releases/ is gitignored and appcast.xml was reset to 1.0.0 (build 2), so
+    # also floor at build 6, the highest ever shipped (v1.1.2).
+    local SHIPPED_FLOOR=6
+    local HIGHEST=$CURRENT_BUILD
+    (( ${PUBLISHED_BUILD:-0} > HIGHEST )) && HIGHEST=$PUBLISHED_BUILD
+    (( SHIPPED_FLOOR > HIGHEST )) && HIGHEST=$SHIPPED_FLOOR
+    local NEW_BUILD=$((HIGHEST + 1))
+
+    # App, widget extension and watch app must share the same version/build.
+    local PLIST
+    for PLIST in "$PROJECT_ROOT/DashDock/Resources/Info.plist" "$PROJECT_ROOT/DashDockWidgets/Info.plist" "$PROJECT_ROOT/DashDockWatch/Info.plist"; do
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" "$PLIST"
+    done
 
     echo "Version: $VERSION (build $NEW_BUILD)"
 

@@ -25,15 +25,19 @@ struct MenuBarPopover: View {
                 startSync()
             }
         }
-        .onChange(of: authManager.isAuthenticated) { _, isAuth in
-            if isAuth {
-                if authManager.currentAccount?.ga4PropertyID == nil {
-                    appState.showSetup = true
-                } else {
-                    startSync()
-                }
-            } else {
+        // Sign-in, sign-out and account switches all change the current account id.
+        .onChange(of: authManager.currentAccount?.id) { _, newID in
+            guard newID != nil else {
                 syncManager.stopPolling()
+                syncManager.clearInMemoryData()
+                return
+            }
+            if authManager.currentAccount?.ga4PropertyID == nil {
+                syncManager.stopPolling()
+                appState.showSetup = true
+            } else {
+                appState.showSetup = false
+                startSync()
             }
         }
     }
@@ -50,7 +54,7 @@ struct MenuBarPopover: View {
 
     private var authenticatedContent: some View {
         VStack(spacing: 0) {
-            MenuBarHeaderView(authManager: authManager, syncManager: syncManager, appState: appState, onStartSync: startSync)
+            MenuBarHeaderView(authManager: authManager, syncManager: syncManager, appState: appState)
             Divider()
             ScrollView {
                 DashboardContentView(syncManager: syncManager)

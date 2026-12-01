@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RefreshSettingsView: View {
     let syncManager: DataSyncManager
+    @State private var subscription = SubscriptionManager.shared
     @State private var realtimeSeconds: Double = 30
     @State private var reportMinutes: Double = 5
 
@@ -13,10 +14,15 @@ struct RefreshSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack {
-                        Slider(value: $realtimeSeconds, in: 15...120, step: 15)
+                        Slider(value: $realtimeSeconds, in: realtimeRange, step: 15)
                         Text("\(Int(realtimeSeconds))s")
                             .monospacedDigit()
                             .frame(width: 40)
+                    }
+                    if !subscription.isPro {
+                        Text("Free plan refreshes at most every \(Int(subscription.minRefreshInterval))s. Upgrade to Pro for \(Int(subscription.proRefreshInterval))s.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                 }
             }
@@ -47,8 +53,16 @@ struct RefreshSettingsView: View {
         .formStyle(.grouped)
         .padding()
         .onAppear {
-            realtimeSeconds = syncManager.realtimeInterval
-            reportMinutes = syncManager.reportInterval / 60
+            realtimeSeconds = syncManager.effectiveRealtimeInterval
+            reportMinutes = syncManager.effectiveReportInterval / 60
         }
+        .onChange(of: subscription.currentTier) { _, _ in
+            realtimeSeconds = max(realtimeSeconds, subscription.minRefreshInterval)
+        }
+    }
+
+    private var realtimeRange: ClosedRange<Double> {
+        let minimum = subscription.minRefreshInterval
+        return minimum...max(minimum, 300)
     }
 }
